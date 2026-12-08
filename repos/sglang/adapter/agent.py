@@ -26,6 +26,8 @@ def _sync_lines(local_p, names):
                 linecache.cache.pop(path, None)
 
 def _rank(scheduler):
+    if hasattr(scheduler, "_rsipod_rank"):
+        return scheduler._rsipod_rank
     for obj in (
         scheduler,
         getattr(scheduler, "tp_worker", None),
@@ -141,17 +143,28 @@ def rpc(scheduler, method, payload=None):
         _sync_lines(local_p, {m for names in _STATE["plans"].values() for m in names})
     return reply
 
-def rsipod_gap(scheduler, gap_id=""):
-    _drain_overlap(scheduler)
+def rsipod_gap(scheduler, gap_id="", quiescent=False):
+    if not quiescent:
+        _drain_overlap(scheduler)
     while True:
         method, payload, box, done = _STATE["gap_queue"].get()
+        release = method == "release_gap" and payload == gap_id
         try:
-            box["reply"] = ({"ok": True, "gap_id": gap_id, "rank": _rank(scheduler)}
-                            if method in ("park", "release_gap") else rpc(scheduler, method, payload))
+            if method in ("park", "release_gap"):
+                box["reply"] = {"ok": payload == gap_id, "gap_id": gap_id, "rank": _rank(scheduler)}
+                if method == "park" and quiescent:
+                    ready = scheduler.is_fully_idle() and not getattr(scheduler, "_deferred_input_requests", ())
+                    if ready:
+                        sys.modules["torch"].cuda.synchronize()
+                    box["reply"]["idle"] = ready
+            else:
+                box["reply"] = rpc(scheduler, method, payload)
         except Exception as exc:
             box["reply"] = F.not_ok(f"{method}: {type(exc).__name__}: {exc}")
         done.set()
-        if method == "release_gap": return
+        if release:
+            return
+
 
 def _control_loop(scheduler, conn):
     try:
@@ -379,6 +392,8 @@ def uninstall_sglang_gms_meta_loader_shim():
 
 
 def _resolve_server_arg(server_args, field):
+    if server_args is None:
+        return None
     try:
         from sglang.srt.arg_groups.overrides import resolution_result
         val = resolution_result(server_args, field)
@@ -389,6 +404,11 @@ def _resolve_server_arg(server_args, field):
             if isinstance(declared, dict) and field in declared:
                 return declared[field]
     return getattr(server_args, field, None)
+
+
+def _attention_dp(server_args):
+    return bool(_resolve_server_arg(server_args, "enable_dp_attention")
+                or int(_resolve_server_arg(server_args, "attn_dp_size") or 1) > 1)
 
 
 def _server_args_uses_gms(server_args):
@@ -473,6 +493,17 @@ def run_scheduler_entry(sock_path, scheduler_module_name, real_entry, *args, **k
         orig_init = scheduler_cls.__init__
         def hooked_init(self, *a, **k):
             orig_init(self, *a, **k)
+            tp_rank = _rank(self)
+            dp_size = int(_resolve_server_arg(server_args, "dp_size") or 1)
+            if dp_size > 1 and not _attention_dp(server_args):
+                dp_rank = getattr(self, "dp_rank", None)
+                if dp_rank is None:
+                    from sglang.srt.runtime_context import get_parallel
+                    dp_rank = get_parallel().dp_rank
+                if dp_rank is None or not 0 <= dp_rank < dp_size:
+                    raise RuntimeError(f"missing scheduler DP rank: {dp_rank}")
+                tp_rank += dp_rank * int(_resolve_server_arg(server_args, "tp_size") or 1)
+            self._rsipod_rank = tp_rank
             participant(self)
             conn = Client(sock_path, "AF_UNIX")
             conn.send({"rank": int(_rank(self)), "pid": os.getpid()})

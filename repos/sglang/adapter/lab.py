@@ -175,7 +175,13 @@ class SglangLab(ConformanceHarness, BaseLab):
         merged = {**self.default_workload(), **(workload or {})}
         params = {"temperature": float(merged["temperature"]), "max_new_tokens": int(merged["max_new_tokens"]),
                   "ignore_eos": bool(merged.get("ignore_eos", True))}
-        tokens = [x.get("output_ids") or x["text"] for x in self.engine.generate(prompt=merged["prompts"], sampling_params=params)]
+        request = {}
+        if self.fake_decode:
+            from sglang.srt.disaggregation.utils import FAKE_BOOTSTRAP_HOST
+            request["bootstrap_host"] = [FAKE_BOOTSTRAP_HOST] * len(merged["prompts"])
+            request["bootstrap_room"] = list(range(1, len(merged["prompts"]) + 1))
+        tokens = [x.get("output_ids") or x["text"]
+                  for x in self.engine.generate(prompt=merged["prompts"], sampling_params=params, **request)]
         return {"digest": hashlib.sha256(json.dumps(tokens).encode()).hexdigest()[:16], "tokens": tokens}
     @staticmethod
     def _preload_fork_subprocs():
@@ -428,6 +434,23 @@ class SglangLab(ConformanceHarness, BaseLab):
             self._restore_weight_cache_env()
             raise
 
+    def _control_topology(self):
+        args = getattr(self.engine, "server_args", None)
+        def resolved(name, default):
+            value = agent._resolve_server_arg(args, name)
+            return self.config.get(name, default) if value is None else value
+
+        tp, dp = int(resolved("tp_size", 1)), int(resolved("dp_size", 1))
+        attention_dp = agent._attention_dp(args)
+        mode = resolved("disaggregation_mode", "null")
+        fake_decode = mode == "decode" and resolved("disaggregation_transfer_backend", None) == "fake"
+        if (int(resolved("nnodes", 1)) != 1 or int(resolved("pp_size", 1)) != 1
+                or resolved("elastic_ep_backend", None)
+                or (attention_dp and resolved("enable_dp_attention_local_control_broadcast", False))
+                or (mode not in (None, "null") and not fake_decode)):
+            raise RuntimeError("RSIPod requires single-node PP1, global control broadcast and local KV or fake decode")
+        return tp if attention_dp else tp * dp, dp > 1 or attention_dp, fake_decode
+
     def _start_engine(self):
         listener, accept_thread, accepted, errors = None, None, {}, []
         try:
@@ -440,16 +463,24 @@ class SglangLab(ConformanceHarness, BaseLab):
             gms_cfg = None
             if self.weight_store is not None and getattr(self.weight_store, "name", "none") != "none":
                 gms_cfg = self._prepare_weight_store()
-            tp_size = int(self.config.get("tp_size", 1))
             self.sock_path = ipc.short_sock_path("fsgl")
             with contextlib.suppress(FileNotFoundError): os.unlink(self.sock_path)
-            listener = Listener(self.sock_path, "AF_UNIX", backlog=max(8, tp_size * 2))
+            listener = Listener(self.sock_path, "AF_UNIX", backlog=128)
 
             def accept_all():
                 try:
-                    while len(accepted) < tp_size:
+                    while True:
                         conn = listener.accept()
-                        accepted[int(conn.recv()["rank"])] = conn
+                        try:
+                            if not conn.poll(self.rpc_timeout):
+                                raise TimeoutError("scheduler registration timed out")
+                            rank = int(conn.recv()["rank"])
+                            if rank in accepted:
+                                raise RuntimeError(f"duplicate scheduler rank {rank}")
+                            accepted[rank] = conn
+                        except BaseException:
+                            conn.close()
+                            raise
                 except Exception as exc:
                     errors.append(exc)
                 finally:
@@ -471,9 +502,15 @@ class SglangLab(ConformanceHarness, BaseLab):
             if hasattr(signal, "SIGQUIT") and threading.current_thread() is threading.main_thread():
                 signal.signal(signal.SIGQUIT, signal.SIG_IGN)
             with contextlib.suppress(Exception): self.engine.tokenizer_manager._subprocess_watchdog.stop()
+            tp_size, self.dp_control, self.fake_decode = self._control_topology()
+            deadline = time.monotonic() + self.rpc_timeout
+            while len(accepted) < tp_size and not errors and time.monotonic() < deadline:
+                time.sleep(0.01)
+            with contextlib.suppress(OSError):
+                listener._listener._socket.shutdown(socket.SHUT_RDWR)
             accept_thread.join(self.rpc_timeout)
-            if errors or len(accepted) != tp_size:
-                raise RuntimeError(f"scheduler handshake failed: {errors or list(accepted)}")
+            if set(accepted) != set(range(tp_size)) or any(not isinstance(e, OSError) for e in errors):
+                raise RuntimeError(f"scheduler handshake failed: expected {tp_size}, got {sorted(accepted)}; {errors}")
             self.ranks, self.rank_conns, self.dirty = tp_size, accepted, False
             self.rank_locks, self.base_text, ver = {r: threading.Lock() for r in range(tp_size)}, {}, "0"
             with contextlib.suppress(Exception): ver = importlib.metadata.version("sglang")
@@ -528,23 +565,35 @@ class SglangLab(ConformanceHarness, BaseLab):
             errors[rank] = exc
     def at_gap(self, fn, timeout=None):
         wait_s, gap_id, io_ref = (timeout if timeout is not None else self.rpc_timeout), f"gap-{next(_counters)}", importlib.import_module(self.io_module)
-        req, chan = io_ref.RpcReqInput(method="rsipod_gap", parameters={"gap_id": gap_id}), self.engine.send_to_rpc
-        (io_ref.sock_send if hasattr(io_ref, "sock_send") else lambda ch, r: (ch.send_pyobj if hasattr(ch, "send_pyobj") else ch.send)(r))(chan, req)
+        quiescent = self.dp_control or self.fake_decode
+        params = {"gap_id": gap_id, "quiescent": True} if quiescent else {"gap_id": gap_id}
+        req = io_ref.RpcReqInput(method="rsipod_gap", parameters=params)
+        if self.dp_control:
+            self.engine.tokenizer_manager._dispatch_to_scheduler(req)
+        else:
+            chan = self.engine.send_to_rpc
+            (io_ref.sock_send if hasattr(io_ref, "sock_send") else lambda ch, r: (ch.send_pyobj if hasattr(ch, "send_pyobj") else ch.send)(r))(chan, req)
         parked, errors = self._fanout("park", gap_id, timeout=wait_s)
-        if errors or not all(r.get("ok") for r in parked.values()):
+        if errors or len(parked) != self.ranks or not all(r.get("ok") for r in parked.values()):
             self.dirty = True
-            raise TimeoutError(f"failed to park TP ranks: {next(iter(errors.values()), 'refused')}")
+            raise TimeoutError(f"failed to park scheduler ranks: {next(iter(errors.values()), parked)}")
         try:
+            if quiescent and not all(r.get("idle") for r in parked.values()):
+                raise RuntimeError("scheduler has pending requests or KV transfers")
             return fn()
         finally:
             if not self.dirty:
-                self._fanout("release_gap", gap_id, timeout=wait_s)
-                ready = (chan.poll(int(wait_s * 1000)) if hasattr(chan, "recv_pyobj") else
-                         chan.poll(wait_s) if hasattr(chan, "poll") else bool(select.select([chan], [], [], wait_s)[0]))
-                if not ready:
+                released, errors = self._fanout("release_gap", gap_id, timeout=wait_s)
+                if errors or len(released) != self.ranks or not all(r.get("ok") for r in released.values()):
                     self.dirty = True
-                    raise TimeoutError(f"RPC barrier timed out after {wait_s} s")
-                (io_ref.sock_recv if hasattr(io_ref, "sock_recv") else lambda ch: (ch.recv_pyobj if hasattr(ch, "recv_pyobj") else ch.recv)())(chan)
+                    raise RuntimeError("failed to release scheduler ranks")
+                if not self.dp_control:
+                    ready = (chan.poll(int(wait_s * 1000)) if hasattr(chan, "recv_pyobj") else
+                             chan.poll(wait_s) if hasattr(chan, "poll") else bool(select.select([chan], [], [], wait_s)[0]))
+                    if not ready:
+                        self.dirty = True
+                        raise TimeoutError(f"RPC barrier timed out after {wait_s} s")
+                    (io_ref.sock_recv if hasattr(io_ref, "sock_recv") else lambda ch: (ch.recv_pyobj if hasattr(ch, "recv_pyobj") else ch.recv)())(chan)
     def _rebuild_all_ranks(self, txn, spec):
         replies, errors = self._fanout("recapture", {"txn": txn, **spec})
         ranks = [F.not_ok(f"rank{r}: {errors[r]}", [F.finding("rebuild_failed", f"rank{r}: {errors[r]}", "recapture ok")],
@@ -596,8 +645,8 @@ class SglangLab(ConformanceHarness, BaseLab):
             self.dirty = True
             raise
     def _reset_state(self):
-        replies = self.at_gap(lambda: [C._call(p, "reset", "state") for p in self.co.participants], self.rpc_timeout)
-        ok = all(r.get("ok") for r in replies)
+        replies, errors = self.at_gap(lambda: self._fanout("reset", "state"), self.rpc_timeout)
+        ok = not errors and len(replies) == self.ranks and all(r.get("ok") for r in replies.values())
         return {"ok": ok, "reset": ["radix_cache", "kv_pool", "mamba_pool", "rng"] if ok else []}
 
     def quiesce_hooks(self, *, release_tags=None, pause_mode="retract", warmup_workload=None):

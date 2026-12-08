@@ -40,3 +40,13 @@ confirmed on a fresh process before an edit is kept.
   Mamba-1 `dt_proj`: 15/15 decode positions differed in logprobs, 0/15 in greedy tokens).
 - **Fresh confirmation:** a candidate edit counts only if a fresh SGLang process started from
   the edited files produces the same digest as the live swap (`conformance` case `c3`).
+
+## DP hot-edit workload
+
+Use real Qwen3-0.6B weights with greedy four-token requests and Graph capture
+disabled. Cover replicated DP at TP2 and DP1, DP2 and DP4. Exercise the Attention
+DP and decode-only fake transfer path separately. Submit requests to all DP groups
+and assert that every scheduler participates in install and undo, the patched
+sampler has a positive witness on every rank, and scheduler PIDs match before and
+after. Compare token IDs across install and undo for ordinary generation. For fake
+prefill, check request completion and witness coverage with synthetic KV.
