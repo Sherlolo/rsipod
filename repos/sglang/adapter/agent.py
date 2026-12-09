@@ -483,8 +483,9 @@ def sync_sglang_gms_globals(server_args):
     gms_sglang._gms_initialized = True
 
 
-def run_scheduler_entry(sock_path, scheduler_module_name, real_entry, *args, **kwargs):
-    TA.arm()   # keep graph templates from the first capture on, for Tier A
+def run_scheduler_entry(sock_path, scheduler_module_name, real_entry, *args, arm_tier_a=True, **kwargs):
+    if arm_tier_a:
+        TA.arm()   # keep graph templates from the first capture on, for Tier A
     server_args = args[0] if args else kwargs.get("server_args")
     if server_args is not None:
         sync_sglang_gms_globals(server_args)

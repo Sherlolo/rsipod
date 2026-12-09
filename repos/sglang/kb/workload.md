@@ -50,3 +50,13 @@ and assert that every scheduler participates in install and undo, the patched
 sampler has a positive witness on every rank, and scheduler PIDs match before and
 after. Compare token IDs across install and undo for ordinary generation. For fake
 prefill, check request completion and witness coverage with synthetic KV.
+
+## Multi-node HTTP launch workload
+
+Exercise fixed Attention DP fake decode on the eight-node TP32/DP4 and
+ten-node TP40/DP5 HCU layouts. Check the complete set of registered ranks,
+one live ping per scheduler, and a global quiescent gap before committing
+a hot edit. The correctness gate is a successful graph recapture on every
+rank, a completed decode request after commit, and rollback that restores
+the prior code and graphs on all ranks. CPU coverage exercises rank
+placement and the real control transport with local workers.

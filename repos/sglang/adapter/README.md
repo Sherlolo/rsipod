@@ -63,6 +63,37 @@ Owns the five live-engine verbs (`install`, `check`, `reset`, `uninstall`, `stat
 - **Decode-only smoke tests:** use `--disaggregation-mode decode --disaggregation-transfer-backend fake`.
   The check supplies fake bootstrap rooms for the generation requests. Use this path
   for decode and transaction coverage. Numerical comparisons belong to normal generation.
-- **Scope:** single-node PP1 with fixed membership. The adapter rejects real PD
-  transfers and multi-node layouts. Use the same DP and TP topology for the entire
-  lab session.
+- **SglangLab scope:** single-node PP1 with fixed membership. The lab rejects real
+  PD transfers. Use the same DP and TP topology for the entire lab session.
+
+## Multi-node Attention DP launcher
+
+Run one launcher per node and provide the same private, newly created
+shared control directory in `RSIPOD_HCU_RUN_DIR` on every node. Put
+`repos/sglang` on `PYTHONPATH` alongside your SGLang installation and pass
+the same SGLang server arguments you use for the deployment, with each
+node's own `--node-rank`. The HCU command uses the following entry point.
+
+    python3 -m adapter.multirank_launch --rsipod-hcu <SGLang server arguments>
+
+The multi-node HTTP entry point supports fixed PP1 and Attention DP with
+global control, and decode-only fake transfer. The TP world must divide
+evenly across nodes and Attention DP groups. For example, TP32/DP4 on eight
+nodes and TP40/DP5 on ten nodes each assign four scheduler ranks per node.
+Use one tokenizer worker. The HCU flag runs the plugin's AITER bootstrap
+and leaves Tier A graph-template setup disabled, as needed by the HCU
+recapture path.
+
+Rank zero publishes the global gap endpoint in the shared directory. Each
+launcher validates its local workers before publishing the rank receipts
+and request directories used by the transaction controller. Point the transaction controller to the case that owns this `participants`
+directory.
+Patch payloads, topology manifests, and model launch arguments belong to
+the deployment.
+
+The following CPU check uses real local worker sockets and the shared
+directory transport. It verifies the production rank placement rules
+and checks that each worker answers a request through its published
+control directory.
+
+    python3 -B -m unittest discover -s repos/sglang/adapter -t repos/sglang -p test_multirank_launch.py
