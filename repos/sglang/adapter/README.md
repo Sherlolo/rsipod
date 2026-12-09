@@ -55,5 +55,14 @@ Owns the five live-engine verbs (`install`, `check`, `reset`, `uninstall`, `stat
   SGLang's `DummyModelLoader` (which re-enters `torch.device("cuda")` and leaks a full duplicate
   weight copy into PyTorch's caching allocator). Teardown (`_restore_weight_cache_env`) restores
   the original `_create_meta_model`.
-- **Scope limits:** `dp_size=1` and `pp_size=1` without `--enable-dp-attention` or PD
-  disaggregation (`docs/architecture.md`).
+- **Single-node DP with TP:** RSIPod registers `dp_size * tp_size` schedulers for
+  replicated DP. Attention DP uses the existing TP world and requires global control
+  broadcast. The coordinator waits for every registered rank to acknowledge the
+  same gap and report idle before it applies or rolls back a patch. The tokenizer
+  control path delivers the request through the DP controller.
+- **Decode-only smoke tests:** use `--disaggregation-mode decode --disaggregation-transfer-backend fake`.
+  The check supplies fake bootstrap rooms for the generation requests. Use this path
+  for decode and transaction coverage. Numerical comparisons belong to normal generation.
+- **Scope:** single-node PP1 with fixed membership. The adapter rejects real PD
+  transfers and multi-node layouts. Use the same DP and TP topology for the entire
+  lab session.
